@@ -1,7 +1,8 @@
 /**
  * MoneyTrack core finance logic — pure, framework-free, fully unit-tested.
  * All amounts are in Egyptian pounds (EGP). Dates are local YYYY-MM-DD strings.
- * Demo/seed data is fictional and clearly labelled as such in the UI and README.
+ * Data itself lives on the server (PostgreSQL, per user); this module only
+ * computes over whatever state the API returned.
  */
 
 export type TxType = 'income' | 'expense';
@@ -46,11 +47,22 @@ export interface Recurring {
   active: boolean;
 }
 
+export type AccountKind = 'asset' | 'liability';
+
+/** A balance-sheet account for net-worth tracking (cash, bank, wallet, card debt…). */
+export interface Account {
+  id: string;
+  name: string;
+  kind: AccountKind;
+  balance: number; // always >= 0; direction comes from `kind`
+}
+
 export interface FinanceState {
   transactions: Transaction[];
   budgets: Budget[];
   goals: Goal[];
   recurring: Recurring[];
+  accounts: Account[];
 }
 
 export interface Category {
@@ -252,6 +264,63 @@ export function goalMonthlyNeeded(goal: Goal, today = new Date()): number {
   return remaining / Math.max(1, Math.ceil(months));
 }
 
+/* ---------------- net worth ---------------- */
+
+export interface NetWorth {
+  assets: number;
+  liabilities: number;
+  /** assets − liabilities; negative when debts exceed what you own */
+  net: number;
+  assetCount: number;
+  liabilityCount: number;
+  /** liabilities / assets, or null when there are no assets to compare against */
+  debtRatio: number | null;
+}
+
+/**
+ * Net worth (Monarch / YNAB-style balance sheet): everything you own
+ * (cash, bank, wallets, savings) minus everything you owe (card balances,
+ * loans, installments). Balances are stored non-negative; `kind` gives direction.
+ */
+export function netWorth(accounts: Account[]): NetWorth {
+  let assets = 0;
+  let liabilities = 0;
+  let assetCount = 0;
+  let liabilityCount = 0;
+  for (const account of accounts) {
+    const balance = Number.isFinite(account.balance) ? Math.max(0, account.balance) : 0;
+    if (account.kind === 'asset') {
+      assets += balance;
+      assetCount += 1;
+    } else {
+      liabilities += balance;
+      liabilityCount += 1;
+    }
+  }
+  return {
+    assets,
+    liabilities,
+    net: assets - liabilities,
+    assetCount,
+    liabilityCount,
+    debtRatio: assets > 0 ? liabilities / assets : null,
+  };
+}
+
+/** Accounts of one kind, largest balance first (for display). */
+export const accountsByKind = (accounts: Account[], kind: AccountKind): Account[] =>
+  accounts.filter((a) => a.kind === kind).sort((a, b) => b.balance - a.balance);
+
+export function validateAccount(name: string, kind: string, balance: number): string[] {
+  const errors: string[] = [];
+  if (!name.trim()) errors.push('name-required');
+  if (name.trim().length > 60) errors.push('name-too-long');
+  if (kind !== 'asset' && kind !== 'liability') errors.push('kind-invalid');
+  if (!Number.isFinite(balance) || balance < 0) errors.push('balance-negative');
+  if (balance > 100_000_000) errors.push('balance-too-large');
+  return errors;
+}
+
 /* ---------------- forecast ---------------- */
 
 export interface Forecast {
@@ -360,6 +429,431 @@ export function applyDueRecurring(
   };
 }
 
+/* ---------------- upcoming bills timeline ---------------- */
+
+export interface UpcomingItem {
+  recurringId: string;
+  title: string;
+  category: string;
+  amount: number;
+  type: TxType;
+  frequency: Frequency;
+  date: string; // YYYY-MM-DD of this occurrence
+  /** Whole days from today: 0 = today, 1 = tomorrow. */
+  daysUntil: number;
+}
+
+export interface UpcomingRecurring {
+  items: UpcomingItem[];
+  /** Sum of expense occurrences in the window ("total due out"). */
+  totalOut: number;
+  /** Sum of income occurrences in the window ("total expected in"). */
+  totalIn: number;
+  /** totalIn − totalOut; negative when more is due out than expected in. */
+  net: number;
+  /** Window length in calendar days, as requested. */
+  days: number;
+}
+
+const isoToUTC = (isoDate: string) => {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return Date.UTC(y, m - 1, d);
+};
+
+const addDaysISO = (isoDate: string, days: number) => {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return toISODate(new Date(y, m - 1, d + days));
+};
+
+/**
+ * Upcoming bills timeline: every occurrence of an *active* recurring item
+ * due in the next `days` calendar days, itemised and sorted by date.
+ *
+ * Window choice (documented): [today, today + days) — today is included
+ * and today + `days` is excluded, so the default 14-day window covers
+ * today … today+13. A weekly item can therefore occur at most twice
+ * (e.g. today and today+7; today+14 falls outside).
+ *
+ * This is a read-only projection: it never mutates state and never
+ * materialises transactions (that is `applyDueRecurring`'s job). It also
+ * differs from `forecastMonth`, which folds upcoming recurring items into
+ * a single month-end total; here each occurrence is listed on its own
+ * date. A `nextDate` in the past is advanced by its frequency until it
+ * reaches the window, so an overdue weekly item shows its next real
+ * occurrence instead of a stale past date (past occurrences themselves
+ * are not listed — they belong to the "due now" flow).
+ */
+export function upcomingRecurring(state: FinanceState, todayISO: string, days = 14): UpcomingRecurring {
+  const items: UpcomingItem[] = [];
+  if (days > 0) {
+    const endExclusive = addDaysISO(todayISO, days);
+    for (const rec of state.recurring) {
+      if (!rec.active) continue;
+      let date = rec.nextDate;
+      let guard = 0;
+      while (date < todayISO && guard < 240) {
+        date = addFrequency(date, rec.frequency);
+        guard += 1;
+      }
+      while (date >= todayISO && date < endExclusive && guard < 240) {
+        items.push({
+          recurringId: rec.id,
+          title: rec.title,
+          category: rec.category,
+          amount: rec.amount,
+          type: rec.type,
+          frequency: rec.frequency,
+          date,
+          daysUntil: Math.round((isoToUTC(date) - isoToUTC(todayISO)) / 86_400_000),
+        });
+        date = addFrequency(date, rec.frequency);
+        guard += 1;
+      }
+    }
+  }
+  items.sort(
+    (a, b) =>
+      a.date.localeCompare(b.date) ||
+      (a.type === b.type ? a.title.localeCompare(b.title) : a.type === 'expense' ? -1 : 1),
+  );
+  const totalOut = items.filter((i) => i.type === 'expense').reduce((sum, i) => sum + i.amount, 0);
+  const totalIn = items.filter((i) => i.type === 'income').reduce((sum, i) => sum + i.amount, 0);
+  return { items, totalOut, totalIn, net: totalIn - totalOut, days };
+}
+
+/* ---------------- subscriptions view ---------------- */
+
+/**
+ * Monthly-equivalent cost of a recurring amount: monthly items cost their
+ * amount; weekly items cost amount × 52/12 (52 weeks spread over 12 months,
+ * so a 900 EGP/week item is 3,900 EGP/month, not 3,600). Annual cost is
+ * monthly-equivalent × 12, i.e. weekly × 52 and monthly × 12 exactly.
+ */
+export const monthlyEquivalent = (amount: number, frequency: Frequency): number => {
+  const safe = Number.isFinite(amount) ? Math.max(0, amount) : 0;
+  return frequency === 'weekly' ? (safe * 52) / 12 : safe;
+};
+
+/**
+ * Next charge date on/after `todayISO`: a `nextDate` in the past is advanced
+ * by its frequency until it reaches today (same projection rule as
+ * `upcomingRecurring` — overdue occurrences belong to the "due now" flow,
+ * they are not shown as the next charge). Read-only; never mutates `rec`.
+ */
+export function nextChargeDate(rec: Recurring, todayISO: string): string {
+  let date = rec.nextDate;
+  let guard = 0;
+  while (date < todayISO && guard < 240) {
+    date = addFrequency(date, rec.frequency);
+    guard += 1;
+  }
+  return date;
+}
+
+export type SubscriptionGroup = 'subscriptions' | 'bills';
+
+export interface SubscriptionItem {
+  recurringId: string;
+  title: string;
+  category: string;
+  /**
+   * 'subscriptions' when the category is `subscriptions`; every other
+   * recurring expense (rent, utilities, groceries…) is 'bills'. The view
+   * deliberately covers ALL active recurring expenses, grouped and labelled
+   * this way, instead of hiding recurring bills that are not subscriptions.
+   */
+  group: SubscriptionGroup;
+  frequency: Frequency;
+  /** Amount charged per occurrence. */
+  amount: number;
+  monthlyEquivalent: number;
+  annualCost: number;
+  nextChargeDate: string; // YYYY-MM-DD, on/after today (see nextChargeDate)
+  daysUntilNextCharge: number;
+  /** monthlyEquivalent / total monthly cost of active items; 0 for paused. */
+  share: number;
+}
+
+export interface SubscriptionGroupTotal {
+  group: SubscriptionGroup;
+  count: number;
+  monthlyTotal: number;
+  annualTotal: number;
+}
+
+export interface SubscriptionSummary {
+  /** Active recurring expenses, most expensive (monthly-equivalent) first. */
+  items: SubscriptionItem[];
+  /**
+   * Paused recurring expenses, shown separately and EXCLUDED from every
+   * total below (they are not being charged). Their share is 0.
+   */
+  pausedItems: SubscriptionItem[];
+  monthlyTotal: number;
+  annualTotal: number;
+  /** Monthly-equivalent of all active recurring income. */
+  monthlyRecurringIncome: number;
+  /** monthlyTotal / monthlyRecurringIncome, or null when there is no
+   *  active recurring income to compare against (never Infinity/NaN). */
+  incomeShare: number | null;
+  mostExpensive: SubscriptionItem | null;
+  /**
+   * Actual charge occurrences due in [today, today+30) — today included,
+   * today+30 excluded, same window convention as `upcomingRecurring`.
+   * A weekly item can therefore contribute up to 5 charges; this is real
+   * cash due, not the monthly-equivalent average.
+   */
+  dueNext30DaysTotal: number;
+  dueNext30DaysCount: number;
+  groups: SubscriptionGroupTotal[];
+}
+
+/**
+ * Subscriptions view (Rocket Money-style), derived honestly from the
+ * recurring items the user already recorded — no bank sync, no invented
+ * subscriptions. Read-only projection over `state.recurring`.
+ */
+export function subscriptionSummary(state: FinanceState, todayISO: string): SubscriptionSummary {
+  const toItem = (rec: Recurring): SubscriptionItem => {
+    const monthly = monthlyEquivalent(rec.amount, rec.frequency);
+    const next = nextChargeDate(rec, todayISO);
+    return {
+      recurringId: rec.id,
+      title: rec.title,
+      category: rec.category,
+      group: rec.category === 'subscriptions' ? 'subscriptions' : 'bills',
+      frequency: rec.frequency,
+      amount: Number.isFinite(rec.amount) ? Math.max(0, rec.amount) : 0,
+      monthlyEquivalent: monthly,
+      annualCost: monthly * 12,
+      nextChargeDate: next,
+      daysUntilNextCharge: Math.max(0, Math.round((isoToUTC(next) - isoToUTC(todayISO)) / 86_400_000)),
+      share: 0,
+    };
+  };
+  const byCost = (a: SubscriptionItem, b: SubscriptionItem) =>
+    b.monthlyEquivalent - a.monthlyEquivalent || a.title.localeCompare(b.title);
+
+  const expenses = state.recurring.filter((r) => r.type === 'expense');
+  const items = expenses.filter((r) => r.active).map(toItem).sort(byCost);
+  const pausedItems = expenses.filter((r) => !r.active).map(toItem).sort(byCost);
+
+  const monthlyTotal = items.reduce((sum, i) => sum + i.monthlyEquivalent, 0);
+  for (const item of items) item.share = monthlyTotal > 0 ? item.monthlyEquivalent / monthlyTotal : 0;
+
+  const monthlyRecurringIncome = state.recurring
+    .filter((r) => r.type === 'income' && r.active)
+    .reduce((sum, r) => sum + monthlyEquivalent(r.amount, r.frequency), 0);
+
+  // Real occurrences due in the next 30 days (expenses only).
+  const endExclusive = addDaysISO(todayISO, 30);
+  let dueNext30DaysTotal = 0;
+  let dueNext30DaysCount = 0;
+  for (const rec of expenses) {
+    if (!rec.active) continue;
+    let date = nextChargeDate(rec, todayISO);
+    let guard = 0;
+    while (date < endExclusive && guard < 60) {
+      dueNext30DaysTotal += Number.isFinite(rec.amount) ? Math.max(0, rec.amount) : 0;
+      dueNext30DaysCount += 1;
+      date = addFrequency(date, rec.frequency);
+      guard += 1;
+    }
+  }
+
+  const groups: SubscriptionGroupTotal[] = (['subscriptions', 'bills'] as SubscriptionGroup[])
+    .map((group) => {
+      const inGroup = items.filter((i) => i.group === group);
+      const monthly = inGroup.reduce((sum, i) => sum + i.monthlyEquivalent, 0);
+      return { group, count: inGroup.length, monthlyTotal: monthly, annualTotal: monthly * 12 };
+    })
+    .filter((g) => g.count > 0);
+
+  return {
+    items,
+    pausedItems,
+    monthlyTotal,
+    annualTotal: monthlyTotal * 12,
+    monthlyRecurringIncome,
+    incomeShare: monthlyRecurringIncome > 0 ? monthlyTotal / monthlyRecurringIncome : null,
+    mostExpensive: items[0] ?? null,
+    dueNext30DaysTotal,
+    dueNext30DaysCount,
+    groups,
+  };
+}
+
+export interface CancellationSavings {
+  count: number;
+  monthlySaved: number;
+  annualSaved: number;
+  /** Monthly total that would remain if the selected items were cancelled. */
+  remainingMonthly: number;
+}
+
+/**
+ * Cancellation-savings simulator math: what cancelling the selected items
+ * WOULD save. Purely hypothetical — it reads the summary and the local
+ * selection only; it never modifies data and cancels nothing.
+ */
+export function cancellationSavings(
+  summary: SubscriptionSummary,
+  selectedIds: Iterable<string>,
+): CancellationSavings {
+  const selected = new Set(selectedIds);
+  const chosen = summary.items.filter((i) => selected.has(i.recurringId));
+  const monthlySaved = chosen.reduce((sum, i) => sum + i.monthlyEquivalent, 0);
+  return {
+    count: chosen.length,
+    monthlySaved,
+    annualSaved: monthlySaved * 12,
+    remainingMonthly: Math.max(0, summary.monthlyTotal - monthlySaved),
+  };
+}
+
+/* ---------------- 3-month cash-flow forecast ---------------- */
+
+export interface CashFlowMonth {
+  month: string; // YYYY-MM
+  startingBalance: number;
+  /** Active recurring income, monthly-equivalent (weekly × 52/12). */
+  recurringIncome: number;
+  /** Active recurring expenses, monthly-equivalent (weekly × 52/12). */
+  recurringExpense: number;
+  /** Average variable (non-recurring-linked) spending, see method below. */
+  variableExpense: number;
+  projectedIncome: number;
+  projectedExpense: number;
+  /** projectedIncome − projectedExpense. */
+  net: number;
+  endingBalance: number;
+  /** True when the projected ending balance is below zero. */
+  negative: boolean;
+}
+
+export interface CashFlowForecast {
+  /**
+   * Current balance the projection starts from: net worth (assets −
+   * liabilities) when the user tracks accounts, otherwise the cumulative
+   * balance of all transactions dated on/before today. The two sources are
+   * never added together (accounts are a balance sheet, transactions a flow;
+   * summing them would double-count).
+   */
+  startingBalance: number;
+  startingBalanceSource: 'accounts' | 'transactions' | 'none';
+  /**
+   * Complete months actually used for the variable-spending average: the
+   * last 3 complete months before the current one, restricted to months
+   * containing at least one transaction (so months before the user started
+   * recording do not drag the average towards zero). Empty when there is
+   * no history in the window.
+   */
+  basisMonths: string[];
+  averageVariableExpense: number;
+  recurringIncomeMonthly: number;
+  recurringExpenseMonthly: number;
+  /** The next 3 complete calendar months after the current month. */
+  months: CashFlowMonth[];
+  /** False when there are no transactions, accounts or active recurring items. */
+  hasData: boolean;
+  anyNegative: boolean;
+  firstNegativeMonth: string | null;
+}
+
+/**
+ * Cash-flow forecast for the next 3 complete months, extending the
+ * month-end `forecastMonth` to a multi-month horizon.
+ *
+ * Method (stated honestly in the UI, read-only, never mutates state):
+ * - Each projected month's income is the monthly-equivalent of active
+ *   recurring income only (`monthlyEquivalent`: weekly × 52/12, the same
+ *   conversion as the subscriptions view). Non-recurring income is NOT
+ *   projected, which keeps the forecast conservative.
+ * - Each projected month's expenses are the monthly-equivalent of active
+ *   recurring expenses plus average variable spending over `basisMonths`.
+ *   Variable spending excludes transactions linked to a recurring item
+ *   (`recurringId` set, i.e. materialised by `applyDueRecurring`) so
+ *   recurring costs are not double-counted. A recurring cost the user
+ *   re-entered manually as an unlinked transaction cannot be detected and
+ *   would still be counted in the average — a documented limitation.
+ * - Paused recurring items are excluded entirely. Balances chain month to
+ *   month; a month is flagged when its ending balance goes below zero.
+ */
+export function cashFlowForecast(state: FinanceState, today = new Date()): CashFlowForecast {
+  const todayISO = toISODate(today);
+  const current = currentMonthKey(today);
+  const safeAmount = (n: number) => (Number.isFinite(n) ? Math.max(0, n) : 0);
+
+  let startingBalance = 0;
+  let startingBalanceSource: CashFlowForecast['startingBalanceSource'] = 'none';
+  if (state.accounts.length > 0) {
+    startingBalance = netWorth(state.accounts).net;
+    startingBalanceSource = 'accounts';
+  } else if (state.transactions.length > 0) {
+    startingBalance = state.transactions
+      .filter((tx) => tx.date <= todayISO)
+      .reduce((sum, tx) => sum + (tx.type === 'income' ? safeAmount(tx.amount) : -safeAmount(tx.amount)), 0);
+    startingBalanceSource = 'transactions';
+  }
+
+  const activeRecurring = state.recurring.filter((r) => r.active);
+  const recurringIncomeMonthly = activeRecurring
+    .filter((r) => r.type === 'income')
+    .reduce((sum, r) => sum + monthlyEquivalent(r.amount, r.frequency), 0);
+  const recurringExpenseMonthly = activeRecurring
+    .filter((r) => r.type === 'expense')
+    .reduce((sum, r) => sum + monthlyEquivalent(r.amount, r.frequency), 0);
+
+  const windowMonths = [shiftMonth(current, -3), shiftMonth(current, -2), shiftMonth(current, -1)];
+  const basisMonths = windowMonths.filter((m) =>
+    state.transactions.some((tx) => monthKeyOf(tx.date) === m),
+  );
+  const variableTotal = state.transactions
+    .filter(
+      (tx) =>
+        tx.type === 'expense' && !tx.recurringId && basisMonths.includes(monthKeyOf(tx.date)),
+    )
+    .reduce((sum, tx) => sum + safeAmount(tx.amount), 0);
+  const averageVariableExpense = basisMonths.length > 0 ? variableTotal / basisMonths.length : 0;
+
+  const months: CashFlowMonth[] = [];
+  let balance = startingBalance;
+  for (let i = 1; i <= 3; i += 1) {
+    const projectedIncome = recurringIncomeMonthly;
+    const projectedExpense = recurringExpenseMonthly + averageVariableExpense;
+    const net = projectedIncome - projectedExpense;
+    const endingBalance = balance + net;
+    months.push({
+      month: shiftMonth(current, i),
+      startingBalance: balance,
+      recurringIncome: recurringIncomeMonthly,
+      recurringExpense: recurringExpenseMonthly,
+      variableExpense: averageVariableExpense,
+      projectedIncome,
+      projectedExpense,
+      net,
+      endingBalance,
+      negative: endingBalance < 0,
+    });
+    balance = endingBalance;
+  }
+
+  const firstNegative = months.find((m) => m.negative);
+  return {
+    startingBalance,
+    startingBalanceSource,
+    basisMonths,
+    averageVariableExpense,
+    recurringIncomeMonthly,
+    recurringExpenseMonthly,
+    months,
+    hasData:
+      state.transactions.length > 0 || state.accounts.length > 0 || activeRecurring.length > 0,
+    anyNegative: Boolean(firstNegative),
+    firstNegativeMonth: firstNegative?.month ?? null,
+  };
+}
+
 /* ---------------- filtering / search ---------------- */
 
 export interface TxFilter {
@@ -457,12 +951,57 @@ function parseCSVLine(line: string): string[] {
 }
 
 export interface CsvImportResult {
+  /** Rows accepted for insertion (valid and not duplicates). */
   transactions: Transaction[];
+  /** transactions.length, named for import reports. */
+  added: number;
+  /** Valid rows skipped because an identical transaction already exists
+   *  (in the current data or earlier in the same file). */
+  duplicates: number;
+  /** Rows skipped because their data is invalid. */
+  invalid: number;
+  /** Back-compat alias for `invalid`. */
   skipped: number;
 }
 
-/** Parse a CSV in the same shape MoneyTrack exports (header row required, any column order). */
-export function parseTransactionsCSV(text: string): CsvImportResult {
+/**
+ * Identity of a transaction for duplicate detection (YNAB/Monarch-style
+ * import de-duplication): same date, type, title, category and amount.
+ * Title matching ignores case and extra whitespace; amounts compare to
+ * the piastre so `250` and `250.00` are the same row. The note is
+ * deliberately excluded — re-exporting with an edited note is still the
+ * same transaction.
+ */
+export function transactionDuplicateKey(
+  tx: Pick<Transaction, 'date' | 'type' | 'title' | 'category' | 'amount'>,
+): string {
+  const title = tx.title.trim().replace(/\s+/g, ' ').toLowerCase();
+  return [tx.date, tx.type, title, tx.category, Math.round(tx.amount * 100)].join('|');
+}
+
+/**
+ * Split incoming rows into ones safe to insert and duplicates of either
+ * `existing` transactions or an earlier incoming row (first copy wins).
+ */
+export function dedupeTransactions(
+  incoming: Transaction[],
+  existing: Transaction[] = [],
+): { accepted: Transaction[]; duplicates: number } {
+  const seen = new Set(existing.map(transactionDuplicateKey));
+  const accepted: Transaction[] = [];
+  let duplicates = 0;
+  for (const tx of incoming) {
+    const key = transactionDuplicateKey(tx);
+    if (seen.has(key)) duplicates += 1;
+    else {
+      seen.add(key);
+      accepted.push(tx);
+    }
+  }
+  return { accepted, duplicates };
+}
+
+function parseTransactionsCSVRaw(text: string): { transactions: Transaction[]; skipped: number } {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length < 2) return { transactions: [], skipped: 0 };
   const header = parseCSVLine(lines[0]).map((h) => h.toLowerCase());
@@ -501,12 +1040,33 @@ export function parseTransactionsCSV(text: string): CsvImportResult {
   return { transactions, skipped };
 }
 
-/* ---------------- demo seed data (fictional) ---------------- */
+/**
+ * Parse a CSV in the same shape MoneyTrack exports (header row required,
+ * any column order), de-duplicating rows repeated within the file itself.
+ */
+export function parseTransactionsCSV(text: string): CsvImportResult {
+  return importTransactionsCSV(text, []);
+}
 
 /**
- * Realistic fictional demo data in EGP, generated relative to `now` so the
- * current month always has activity and the last 6 months power the charts.
- * This is sample data only — no real financial information.
+ * Full CSV import against the transactions already in the app: rows that
+ * duplicate an existing transaction (or an earlier row in the file) are
+ * skipped, so re-importing the same export is a no-op. The result is a
+ * complete report — added / duplicates skipped / invalid skipped.
+ */
+export function importTransactionsCSV(text: string, existing: Transaction[] = []): CsvImportResult {
+  const { transactions: valid, skipped: invalid } = parseTransactionsCSVRaw(text);
+  const { accepted, duplicates } = dedupeTransactions(valid, existing);
+  return { transactions: accepted, added: accepted.length, duplicates, invalid, skipped: invalid };
+}
+
+/* ---------------- sample data shape (tests / reference) ---------------- */
+
+/**
+ * Realistic sample data in EGP, generated relative to `now`. The server
+ * seeds the shared demo account with the same shape (api/_lib/seed.js);
+ * this copy exists for unit tests and as a reference. Real users start
+ * with their own empty data.
  */
 export function seedState(now = new Date()): FinanceState {
   const transactions: Transaction[] = [];
@@ -522,7 +1082,7 @@ export function seedState(now = new Date()): FinanceState {
     const base = new Date(now.getFullYear(), now.getMonth() - monthOffset, 1);
     const lastDay = new Date(base.getFullYear(), base.getMonth() + 1, 0).getDate();
     const d = Math.min(day, lastDay);
-    // Current month only contains activity up to today — no future-dated demo rows.
+    // Current month only contains activity up to today — no future-dated rows.
     if (monthOffset === 0 && d > now.getDate()) return;
     n += 1;
     transactions.push({
@@ -559,7 +1119,7 @@ export function seedState(now = new Date()): FinanceState {
     push(offset, 7, 'expense', 'كورس React متقدم', offset === 0 || offset === 3 ? 1800 : 0 + 450, 'education');
     push(offset, 4, 'expense', 'اشتراكات: Netflix + Spotify + iCloud', 585, 'subscriptions');
     if (offset === 0) {
-      // Push dining over its demo budget so the alert system is visible.
+      // Push dining over its budget so the alert system is visible.
       push(0, 12, 'expense', 'عزومة عائلية — مطعم', 2100, 'dining');
     }
   }
@@ -602,6 +1162,15 @@ export function seedState(now = new Date()): FinanceState {
       { id: 'rec-groceries', type: 'expense', title: 'طلبات بقالة أسبوعية', amount: 900, category: 'groceries', frequency: 'weekly', nextDate: nextWeekly(3), active: true },
       { id: 'rec-music', type: 'expense', title: 'اشتراك تطبيق موسيقى', amount: 149, category: 'subscriptions', frequency: 'monthly', nextDate: nextWeekly(-1), active: true },
       { id: 'rec-gym', type: 'expense', title: 'اشتراك جيم', amount: 750, category: 'health', frequency: 'monthly', nextDate: nextMonthly(6), active: false },
+    ],
+    // Sample balance sheet (EGP) for the demo account shape.
+    accounts: [
+      { id: 'acc-cash', name: 'كاش في المحفظة', kind: 'asset', balance: 6500 },
+      { id: 'acc-bank', name: 'حساب بنكي جاري', kind: 'asset', balance: 48200 },
+      { id: 'acc-wallet', name: 'محفظة إلكترونية', kind: 'asset', balance: 3200 },
+      { id: 'acc-savings', name: 'حساب توفير', kind: 'asset', balance: 106700 },
+      { id: 'acc-card', name: 'بطاقة ائتمان — مستحق', kind: 'liability', balance: 8400 },
+      { id: 'acc-installment', name: 'قسط لابتوب — المتبقي', kind: 'liability', balance: 12000 },
     ],
   };
 }
