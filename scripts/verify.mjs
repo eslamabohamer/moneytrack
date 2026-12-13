@@ -1,15 +1,19 @@
 /**
  * MoneyTrack verification script (run after `npm run build`):
- *  1. Exercises the Vercel serverless API handlers with mock req/res.
+ *  1. Exercises the Vercel serverless API router with mock req/res
+ *     (no database needed: health must report its state honestly and
+ *     protected routes must refuse unauthenticated calls).
  *  2. Checks WCAG AA contrast for the main text/background pairs (both themes).
  *  3. Static checks on the built HTML (SEO meta, lang/dir, favicon) and
- *     source accessibility hooks (labels, aria, roles, focus styles).
+ *     source accessibility hooks (labels, aria, roles, focus styles),
+ *     plus honesty checks: no leftover "demo data" claims and finance
+ *     data no longer persisted to localStorage.
+ * For full auth/CRUD/isolation coverage against real PostgreSQL, run
+ * `npm run test:api` (see scripts/test-api.mjs).
  * Exits non-zero on any failure.
  */
 import { readFileSync, existsSync } from 'node:fs';
-import summaryHandler from '../api/summary.js';
-import categoriesHandler from '../api/categories.js';
-import seedHandler from '../api/seed.js';
+import { handle } from '../api/_lib/handler.js';
 
 let passed = 0;
 let failed = 0;
@@ -25,27 +29,44 @@ const mockRes = () => ({
   setHeader(k, v) { this.headers[k] = v; },
   end(b) { this.body = b; },
 });
-const call = (handler, url = '/', method = 'GET') => {
+const call = async (url = '/', method = 'GET', body = undefined, headers = {}) => {
   const res = mockRes();
-  handler({ method, url }, res);
-  return { status: res.statusCode, json: JSON.parse(res.body || '{}') };
+  await handle({ method, url, body, headers }, res);
+  return { status: res.statusCode, json: JSON.parse(res.body || '{}'), text: res.body };
 };
 
-console.log('API handlers');
-const summary = call(summaryHandler, '/api/summary');
-check('GET /api/summary → 200', summary.status === 200);
-check('summary is labelled demo with EGP currency', summary.json.demo === true && summary.json.currency === 'EGP');
-check('summary balance = income − expense', summary.json.balance === summary.json.income - summary.json.expense);
-check('summary has category breakdown', Object.keys(summary.json.byCategory ?? {}).length >= 3);
-const badMonth = call(summaryHandler, '/api/summary?month=garbage');
-check('invalid month param falls back safely', badMonth.status === 200 && /^\d{4}-\d{2}$/.test(badMonth.json.month));
-const categories = call(categoriesHandler, '/api/categories');
+console.log('API router (no database required)');
+const health = await call('/api/health');
+check('GET /api/health reports DB state honestly (200 connected / 503 not)',
+  (health.status === 200 && health.json.database?.connected === true) ||
+  (health.status === 503 && health.json.database?.connected === false));
+check('health names the moneytrack schema', health.json.database?.schema === 'moneytrack');
+check('health leaks no connection string or secret',
+  !/postgres:\/\//.test(health.text) && !/JWT_SECRET/.test(health.text));
+const categories = await call('/api/categories');
 check('GET /api/categories → bilingual categories', categories.status === 200 && categories.json.categories.length === 14
   && categories.json.categories.every((c) => c.ar && c.en && c.color));
-const seed = call(seedHandler, '/api/seed');
-check('GET /api/seed → transactions+budgets+goals', seed.status === 200
-  && seed.json.transactions.length > 40 && seed.json.budgets.length >= 5 && seed.json.goals.length === 3);
-check('POST is rejected with 405', call(summaryHandler, '/api/summary', 'POST').status === 405);
+check('categories are not labelled demo', categories.json.demo === undefined);
+check('GET /api/state unauthenticated → 401', (await call('/api/state')).status === 401);
+check('GET /api/summary unauthenticated → 401', (await call('/api/summary')).status === 401);
+check('POST /api/transactions unauthenticated → 401',
+  (await call('/api/transactions', 'POST', { type: 'expense', title: 'x', amount: 1, category: 'other', date: '2026-01-01' })).status === 401);
+const badLogin = await call('/api/auth/login', 'POST', { email: 'not-an-email', password: 'x' });
+check('login validation → 400 invalid-email', badLogin.status === 400 && badLogin.json.error?.code === 'invalid-email');
+const weakRegister = await call('/api/auth/register', 'POST', { name: 'X', email: 'x@test.app', password: 'short' });
+check('register weak password → 400', weakRegister.status === 400 && weakRegister.json.error?.code === 'weak-password');
+check('unknown API route → 404', (await call('/api/seed')).status === 404);
+check('health reports mailProviderConfigured boolean (no secrets)',
+  typeof health.json.mailProviderConfigured === 'boolean');
+check('POST /api/auth-resend-verification unauthenticated → 401',
+  (await call('/api/auth-resend-verification', 'POST', {})).status === 401);
+const weakReset = await call('/api/auth-reset-password', 'POST', { token: 'x'.repeat(43), password: 'short' });
+check('reset with weak password → 400 weak-password (token not burned)',
+  weakReset.status === 400 && weakReset.json.error?.code === 'weak-password');
+const resetRequest = await call('/api/auth-request-password-reset', 'POST', { email: 'nobody@test.app' });
+check('request-password-reset is enumeration-safe (generic 200, or 503 without DB)',
+  (resetRequest.status === 200 && resetRequest.json.ok === true && !resetRequest.text.includes('nobody'))
+  || resetRequest.status === 503);
 
 console.log('WCAG AA contrast (≥ 4.5:1 for text)');
 const luminance = (hex) => {
@@ -100,6 +121,23 @@ check('visible focus style in CSS', css.includes(':focus-visible'));
 check('print stylesheet for monthly summary', css.includes('@media print'));
 check('responsive breakpoints', css.includes('@media (max-width: 600px)'));
 check('dark theme variables', css.includes("[data-theme='dark']"));
+
+console.log('Real-product honesty checks');
+const i18n = readFileSync('src/lib/i18n.ts', 'utf8');
+const apiClient = readFileSync('src/lib/api.ts', 'utf8');
+check('no misleading demo-data claims in UI strings',
+  !/demoBadge|demoNote|بيانات تجريبية|Demo mode|fictional data/i.test(i18n) && !/demoBadge|demoNote/.test(app));
+check('auth screen present (login/register/demo account)',
+  app.includes('auth-email') && app.includes('auth-password') && app.includes('DEMO_CREDENTIALS'));
+check('finance data not persisted to localStorage',
+  !app.includes("localStorage.setItem(STATE_KEY") && !apiClient.includes('moneytrack:v1'));
+check('session-only localStorage in API client', apiClient.includes("'moneytrack:session'"));
+check('logout + demo reset wired to API', app.includes('api.logout') && app.includes('api.resetDemo'));
+check('forgot/reset/verify UI wired (deep links, banner, resend)',
+  app.includes('forgotPassword') && app.includes('reset_token') && app.includes('verify_token')
+  && app.includes('api.requestPasswordReset') && app.includes('api.resetPassword')
+  && app.includes('api.verifyEmail') && app.includes('api.resendVerification')
+  && app.includes('unverifiedBanner'));
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);
